@@ -1,0 +1,101 @@
+name: Release
+
+# Checks every model, builds registry.json from the reports, signs it with Sigstore (keyless:
+# the signature names this workflow on main, which mcpelevator checks) and commits it to main.
+# The publish job waits for a reviewer of the `release` environment to approve it.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+
+jobs:
+  check:
+    name: Check models (${{ matrix.arch }})
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r requirements.lock
+      - name: Is the engine pinned for this architecture?
+        id: engine
+        run: |
+          if python -c "import json,sys; sys.exit(0 if '${{ matrix.arch }}' in json.load(open('engine.json'))['assets'] else 1)"; then
+            echo "pinned=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::the pinned engine has no ${{ matrix.arch }} build; skipping"
+          fi
+      - uses: actions/cache@v6
+        if: steps.engine.outputs.pinned == 'true'
+        with:
+          path: .cache
+          key: models-${{ matrix.arch }}-${{ hashFiles('engine.json', 'entries/*.json') }}
+          restore-keys: models-${{ matrix.arch }}-
+      - name: Download, verify and test every model
+        if: steps.engine.outputs.pinned == 'true'
+        run: python scripts/registry_tool.py check-model --arch "${{ matrix.arch }}" --report "report-${{ matrix.arch }}.json"
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.engine.outputs.pinned == 'true'
+        with:
+          name: report-${{ matrix.arch }}
+          path: report-${{ matrix.arch }}.json
+          if-no-files-found: ignore
+
+  publish:
+    name: Build, sign and publish
+    needs: check
+    # An arm64 failure doesn't block a release; build still needs an x64 pass for every entry.
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+      id-token: write # the Sigstore signing certificate is issued for this workflow's identity
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }} # the commit the models were checked at
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r requirements.lock
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: report-*
+          path: reports
+          merge-multiple: true
+      - name: Build
+        run: |
+          # No reports when entries/ is empty (a release withdrawing every model).
+          shopt -s nullglob
+          args=()
+          for report in reports/*.json; do args+=(--report "$report"); done
+          python scripts/registry_tool.py build "${args[@]}"
+      - name: Sign
+        run: sigstore sign --bundle registry.json.sigstore.json --overwrite registry.json
+      - name: Verify
+        run: python scripts/registry_tool.py verify --previous-ref HEAD
+      - name: Commit to main
+        run: |
+          sequence=$(python -c "import json; print(json.load(open('registry.json'))['sequence'])")
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add registry.json registry.json.sigstore.json
+          git commit -m "Release registry sequence $sequence"
+          # Fails, publishing nothing, if main moved since the check.
+          git push origin HEAD:refs/heads/main

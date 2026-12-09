@@ -16,15 +16,18 @@ jobs:
     name: Validate, test, verify
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install -r requirements.txt
-      - name: Validate entries and schema
+          cache: pip
+      - run: pip install --require-hashes -r requirements.lock
+      - name: Validate entries
         run: python scripts/registry_tool.py validate
+      - name: Schema is generated from the data model
+        run: python scripts/registry_tool.py schema --check
       - name: Test the tool
         run: python -m unittest discover -s tests
       - name: Verify signature, sequence and expiry
@@ -38,8 +41,9 @@ jobs:
 
   models:
     name: Check models (${{ matrix.arch }})
-    # On a pull request the entries it changes (all of them if it moves the engine);
-    # on schedule or by hand, all of them.
+    # A pull request checks the entries it changes (all of them if it moves the engine);
+    # the weekly run and a manual run check all of them.
+    if: github.event_name != 'push'
     strategy:
       fail-fast: false
       matrix:
@@ -51,13 +55,14 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install -r requirements.txt
+          cache: pip
+      - run: pip install --require-hashes -r requirements.lock
       - name: Is the engine pinned for this architecture?
         id: engine
         run: |
@@ -70,7 +75,7 @@ jobs:
           else
             echo "::notice::the pinned engine has no ${{ matrix.arch }} build; skipping"
           fi
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         if: steps.engine.outputs.pinned == 'true'
         with:
           path: .cache
@@ -80,13 +85,12 @@ jobs:
         if: steps.engine.outputs.pinned == 'true'
         run: |
           args=(--arch "${{ matrix.arch }}" --report "report-${{ matrix.arch }}.json")
-          # A pull request checks the entries it changes, or all of them when it moves the engine.
           if [ "${{ github.event_name }}" = pull_request ] \
               && git diff --quiet "origin/${{ github.base_ref }}...HEAD" -- engine.json; then
             args+=(--changed-since "origin/${{ github.base_ref }}")
           fi
           python scripts/registry_tool.py check-model "${args[@]}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always() && steps.engine.outputs.pinned == 'true'
         with:
           name: report-${{ matrix.arch }}

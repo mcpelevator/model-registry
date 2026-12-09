@@ -1,23 +1,21 @@
 #!/usr/bin/env python3
-"""Build, sign, verify and test the mcpelevator model registry.
+"""Validate, check, build and verify the mcpelevator model registry.
 
 Subcommands:
-  validate      check entries/, withdrawn.json and (if present) registry.json against the schema
+  validate      check entries/, withdrawn.json and (if present) registry.json
+  schema        write schema/registry.schema.json from the data model (--check: fail if stale)
   check-model   download each model, verify size and SHA-256, run it in the pinned llama.cpp
                 engine and run the tool-calling check; writes a JSON report
-  build         assemble registry.json from entries/ and a passing check report
-  keygen        make an Ed25519 key pair (private key stays with the maintainer)
-  sign          sign registry.json with the maintainer's private key
-  verify        verify registry.json's signature, sequence and expiry
-  pin-engine    pin a llama.cpp release's prebuilt Linux CPU assets into engine.json
+  build         assemble registry.json from entries/ and passing check reports
+  verify        verify registry.json's Sigstore bundle, sequence and expiry
+  pin-engine    pin a llama.cpp release's prebuilt Ubuntu CPU builds into engine.json
 
-Only the standard library plus `cryptography` and `jsonschema` (requirements.txt).
+Signing happens in the Release workflow with the sigstore CLI; there is no key to keep.
 """
 
 from __future__ import annotations
 
 import argparse
-import base64
 import datetime as dt
 import hashlib
 import json
@@ -28,166 +26,131 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
-import urllib.error
 import urllib.request
-import zipfile
 from pathlib import Path
 from typing import Any
+
+from pydantic import TypeAdapter, ValidationError
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from registry_models import (SCHEMA_VERSION, Engine, Entry, Model, Registry,  # noqa: E402
+                             Withdrawal, json_schema, listing_problems)
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = ROOT / "schema" / "registry.schema.json"
 ENTRIES_DIR = ROOT / "entries"
 WITHDRAWN_PATH = ROOT / "withdrawn.json"
 REGISTRY_PATH = ROOT / "registry.json"
-SIGNATURE_PATH = ROOT / "registry.json.sig"
-PUBLIC_KEY_PATH = ROOT / "keys" / "registry.pub"
+BUNDLE_PATH = ROOT / "registry.json.sigstore.json"
 ENGINE_PATH = ROOT / "engine.json"
 
-SCHEMA_VERSION = 1
+SIGNER_IDENTITY = ("https://github.com/mcpelevator/model-registry/.github/workflows/"
+                   "release.yml@refs/heads/main")
+SIGNER_ISSUER = "https://token.actions.githubusercontent.com"
 DEFAULT_LIFETIME_DAYS = 90
 ARCHES = ("x64", "arm64")
-ENGINE_ASSET = re.compile(r"^llama-b(\d+)-bin-ubuntu-(x64|arm64)\.zip$")
+ENGINE_ASSET = re.compile(r"^llama-b(\d+)-bin-ubuntu-(x64|arm64)\.tar\.gz$")
 LLAMA_CPP_REPO = "ggml-org/llama.cpp"
-CHUNK = 1 << 20
+WITHDRAWN = TypeAdapter(list[Withdrawal])
 
 
 class ToolError(Exception):
     """A failure with a message meant for the person running the tool."""
 
 
-# ---------------------------------------------------------------- helpers
-
-
 def now() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
 
 
-def iso(t: dt.datetime) -> str:
-    return t.isoformat().replace("+00:00", "Z")
-
-
-def parse_iso(value: str) -> dt.datetime:
-    return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
-
-
-def load_json(path: Path) -> Any:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        raise ToolError(f"{path.relative_to(ROOT)} is missing") from None
-    except json.JSONDecodeError as exc:
-        raise ToolError(f"{path.relative_to(ROOT)} is not valid JSON: {exc}") from None
-
-
 def dump_json(data: Any) -> bytes:
-    """The one serialization the signature covers: stable keys, two-space indent, LF."""
     return (json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode()
 
 
-def schema_validator(definition: str | None = None):
-    import jsonschema
-
-    schema = load_json(SCHEMA_PATH)
-    if definition is not None:
-        schema = {"$schema": schema["$schema"], "$defs": schema["$defs"],
-                  "$ref": f"#/$defs/{definition}"}
-    return jsonschema.Draft202012Validator(
-        schema, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER)
+def describe(error: ValidationError, label: str) -> list[str]:
+    return [f"{label}: {'/'.join(map(str, e['loc'])) or '(root)'}: {e['msg']}"
+            for e in error.errors()]
 
 
-def schema_errors(validator, data: Any, label: str) -> list[str]:
-    return [f"{label}: {'/'.join(map(str, e.absolute_path)) or '(root)'}: {e.message}"
-            for e in sorted(validator.iter_errors(data), key=lambda e: list(e.absolute_path))]
+def parse(kind: Any, path: Path) -> Any:
+    """Read path as kind (a model class or TypeAdapter), with readable errors."""
+    if not path.exists():
+        raise ToolError(f"{path.name} is missing")
+    data = path.read_bytes()
+    try:
+        return kind.validate_json(data) if isinstance(kind, TypeAdapter) \
+            else kind.model_validate_json(data)
+    except ValidationError as exc:
+        raise ToolError("\n".join(describe(exc, path.name))) from None
 
 
-def load_entries() -> list[dict[str, Any]]:
-    return [load_json(p) for p in sorted(ENTRIES_DIR.glob("*.json"))]
-
-
-def entry_errors(entries: list[dict[str, Any]], paths: list[Path]) -> list[str]:
-    validator = schema_validator("entry")
-    errors: list[str] = []
-    seen_ids: dict[str, str] = {}
-    seen_hashes: dict[str, str] = {}
-    for entry, path in zip(entries, paths):
-        label = str(path.relative_to(ROOT))
-        found = schema_errors(validator, entry, label)
-        errors += found
-        if found:
+def load_listing() -> tuple[list[Entry], list[Withdrawal]]:
+    """Every entry and withdrawal, or a ToolError naming every problem."""
+    entries, errors = [], []
+    for path in sorted(ENTRIES_DIR.glob("*.json")):
+        label = f"entries/{path.name}"
+        try:
+            entry = Entry.model_validate_json(path.read_bytes())
+        except ValidationError as exc:
+            errors += describe(exc, label)
             continue
-        if path.stem != entry["id"]:
-            errors.append(f"{label}: file name must be the entry id ({entry['id']}.json)")
-        if entry["default_context"] > entry["context_length"]:
-            errors.append(f"{label}: default_context is larger than context_length")
-        for key, seen in (("id", seen_ids), ("sha256", seen_hashes)):
-            if entry[key] in seen:
-                errors.append(f"{label}: {key} also used by {seen[entry[key]]}")
-            seen[entry[key]] = label
-    return errors
+        if path.stem != entry.id:
+            errors.append(f"{label}: file name must be the entry id ({entry.id}.json)")
+        entries.append(entry)
+    try:
+        withdrawn = parse(WITHDRAWN, WITHDRAWN_PATH)
+    except ToolError as exc:
+        errors.append(str(exc))
+        withdrawn = []
+    errors += listing_problems(entries, withdrawn)
+    if errors:
+        raise ToolError("\n".join(errors))
+    return entries, withdrawn
 
 
 def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as handle:
-        while block := handle.read(CHUNK):
-            digest.update(block)
-    return digest.hexdigest()
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def download(url: str, dest: Path, *, size: int | None, sha256: str,
-             headers: dict[str, str] | None = None) -> Path:
-    """Fetch url into dest, verifying size and SHA-256 before the file takes its name."""
-    if dest.exists() and (size is None or dest.stat().st_size == size) \
-            and sha256_file(dest) == sha256:
-        return dest
+def check_file(path: Path, size: int, sha256: str) -> None:
+    if path.stat().st_size != size:
+        raise ToolError(f"{path.name}: {path.stat().st_size} bytes, expected {size}")
+    if (digest := sha256_file(path)) != sha256:
+        raise ToolError(f"{path.name}: SHA-256 {digest}, expected {sha256}")
+
+
+def fetch(url: str, dest: Path) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    part = dest.with_name(dest.name + ".part")
-    request = urllib.request.Request(url, headers={"User-Agent": "model-registry-check",
-                                                   **(headers or {})})
-    digest = hashlib.sha256()
-    received = 0
-    print(f"  downloading {url}", flush=True)
-    with urllib.request.urlopen(request, timeout=60) as response, part.open("wb") as out:
-        while block := response.read(CHUNK):
-            out.write(block)
-            digest.update(block)
-            received += len(block)
-    if size is not None and received != size:
-        part.unlink(missing_ok=True)
-        raise ToolError(f"{url}: got {received} bytes, expected {size}")
-    if digest.hexdigest() != sha256:
-        part.unlink(missing_ok=True)
-        raise ToolError(f"{url}: SHA-256 {digest.hexdigest()} does not match {sha256}")
-    part.replace(dest)
+    request = urllib.request.Request(url, headers={"User-Agent": "model-registry"})
+    with urllib.request.urlopen(request, timeout=300) as response, dest.open("wb") as out:
+        shutil.copyfileobj(response, out, 1 << 20)
     return dest
 
 
-# ---------------------------------------------------------------- validate
+# ---------------------------------------------------------------- validate / schema
 
 
 def cmd_validate(_: argparse.Namespace) -> None:
-    paths = sorted(ENTRIES_DIR.glob("*.json"))
-    entries = [load_json(p) for p in paths]
-    errors = entry_errors(entries, paths)
-    withdrawn = load_json(WITHDRAWN_PATH)
-    if not isinstance(withdrawn, list):
-        errors.append("withdrawn.json: must be a list")
-    else:
-        validator = schema_validator("withdrawal")
-        for i, item in enumerate(withdrawn):
-            errors += schema_errors(validator, item, f"withdrawn.json[{i}]")
-        listed = {e.get("sha256") for e in entries}
-        for item in withdrawn:
-            if isinstance(item, dict) and item.get("sha256") in listed:
-                errors.append(f"withdrawn.json: {item.get('id')} is withdrawn but still in entries/")
+    entries, withdrawn = load_listing()
     if REGISTRY_PATH.exists():
-        errors += schema_errors(schema_validator(), load_json(REGISTRY_PATH), "registry.json")
-    if errors:
-        raise ToolError("\n".join(errors))
+        parse(Registry, REGISTRY_PATH)
     print(f"ok: {len(entries)} entries, {len(withdrawn)} withdrawn"
           + (", registry.json valid" if REGISTRY_PATH.exists() else ""))
+
+
+def cmd_schema(args: argparse.Namespace) -> None:
+    generated = dump_json(json_schema())
+    if args.check:
+        if not SCHEMA_PATH.exists() or SCHEMA_PATH.read_bytes() != generated:
+            raise ToolError("schema/registry.schema.json is stale: run "
+                            "python scripts/registry_tool.py schema and commit it")
+        print("ok: schema/registry.schema.json is current")
+        return
+    SCHEMA_PATH.write_bytes(generated)
+    print("wrote schema/registry.schema.json")
 
 
 # ---------------------------------------------------------------- engine
@@ -202,129 +165,93 @@ def github_api(path: str) -> Any:
         return json.load(response)
 
 
+def release_assets(release: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {m.group(2): a for a in release.get("assets", [])
+            if (m := ENGINE_ASSET.match(a["name"]))}
+
+
 def cmd_pin_engine(args: argparse.Namespace) -> None:
-    release = github_api(f"repos/{LLAMA_CPP_REPO}/releases/"
-                         + (f"tags/{args.tag}" if args.tag else "latest"))
-    tag = release["tag_name"]
-    assets: dict[str, dict[str, Any]] = {}
-    build = None
-    with tempfile.TemporaryDirectory() as tmp:
-        for asset in release["assets"]:
-            match = ENGINE_ASSET.match(asset["name"])
-            if not match:
-                continue
-            build, arch = int(match.group(1)), match.group(2)
-            # Hash the bytes we fetched; a published digest is only cross-checked.
-            path = Path(tmp) / asset["name"]
-            request = urllib.request.Request(asset["browser_download_url"],
-                                             headers={"User-Agent": "model-registry"})
-            with urllib.request.urlopen(request, timeout=300) as response, path.open("wb") as out:
-                shutil.copyfileobj(response, out, CHUNK)
-            digest = sha256_file(path)
-            published = (asset.get("digest") or "").removeprefix("sha256:")
-            if published and published != digest:
-                raise ToolError(f"{asset['name']}: downloaded SHA-256 {digest} "
-                                f"differs from the published {published}")
-            assets[arch] = {"name": asset["name"], "url": asset["browser_download_url"],
-                            "size_bytes": path.stat().st_size, "sha256": digest}
-    if not assets or build is None:
-        raise ToolError(f"{tag}: no prebuilt Ubuntu CPU asset matches {ENGINE_ASSET.pattern}")
-    ENGINE_PATH.write_bytes(dump_json({"repository": LLAMA_CPP_REPO, "tag": tag,
-                                       "build": build, "assets": assets}))
-    print(f"pinned {tag} (build {build}) for {', '.join(sorted(assets))}")
+    path = f"repos/{LLAMA_CPP_REPO}/releases/"
+    release = github_api(path + (f"tags/{args.tag}" if args.tag else "latest"))
+    build_release = release
+    if not release_assets(release):
+        # Semver releases (v1.1.1) name the nightly build release (bNNNNN) that holds the files.
+        match = re.search(rf"github\.com/{re.escape(LLAMA_CPP_REPO)}/releases/tag/(b\d+)",
+                          release.get("body") or "")
+        if not match:
+            raise ToolError(f"{release['tag_name']}: no Ubuntu CPU assets and no build release "
+                            "named")
+        build_release = github_api(path + f"tags/{match.group(1)}")
+    found = release_assets(build_release)
+    if not found:
+        raise ToolError(f"{build_release['tag_name']}: no asset matches {ENGINE_ASSET.pattern}")
+    builds = {int(ENGINE_ASSET.match(a["name"]).group(1)) for a in found.values()}
+    if len(builds) != 1:
+        raise ToolError(f"{build_release['tag_name']}: assets from several builds {sorted(builds)}")
+    downloads = Path(args.download_dir or tempfile.mkdtemp())
+    assets = {}
+    for arch, asset in sorted(found.items()):
+        # Pin the hash of the bytes downloaded; GitHub's published digest is a cross-check.
+        file = fetch(asset["browser_download_url"], downloads / asset["name"])
+        digest = sha256_file(file)
+        published = (asset.get("digest") or "").removeprefix("sha256:")
+        if published and published != digest:
+            raise ToolError(f"{asset['name']}: downloaded SHA-256 {digest} differs from the "
+                            f"published {published}")
+        assets[arch] = {"name": asset["name"], "url": asset["browser_download_url"],
+                        "size_bytes": file.stat().st_size, "sha256": digest}
+        print(f"  {arch}: {asset['name']} {digest}"
+              + ("" if published else " (no published digest to compare)"))
+    engine = Engine(repository=LLAMA_CPP_REPO, tag=release["tag_name"],
+                    build_tag=build_release["tag_name"], build=builds.pop(), assets=assets)
+    ENGINE_PATH.write_bytes(dump_json(engine.model_dump(mode="json")))
+    print(f"pinned {engine.tag} (build {engine.build_tag}) for {', '.join(sorted(assets))}; "
+          f"files in {downloads}")
 
 
 def host_arch() -> str:
     machine = os.uname().machine
-    return {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(
-        machine, machine)
+    return {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64"}.get(machine, machine)
 
 
 def prepare_engine(cache: Path, arch: str) -> tuple[Path, int]:
     if not ENGINE_PATH.exists():
         raise ToolError("engine.json is missing: run the 'Pin engine' workflow first")
-    engine = load_json(ENGINE_PATH)
-    asset = engine["assets"].get(arch)
+    engine = parse(Engine, ENGINE_PATH)
+    asset = engine.assets.get(arch)
     if asset is None:
-        raise ToolError(f"engine {engine['tag']} has no prebuilt asset for {arch}")
-    archive = download(asset["url"], cache / "engine" / asset["name"],
-                       size=asset["size_bytes"], sha256=asset["sha256"])
-    target = cache / "engine" / f"{engine['tag']}-{arch}"
+        raise ToolError(f"engine {engine.tag} has no prebuilt asset for {arch}")
+    archive = cache / "engine" / asset.name
+    if not (archive.exists() and archive.stat().st_size == asset.size_bytes
+            and sha256_file(archive) == asset.sha256):
+        print(f"  downloading {asset.url}", flush=True)
+        part = fetch(asset.url, archive.with_name(asset.name + ".part"))
+        check_file(part, asset.size_bytes, asset.sha256)
+        part.replace(archive)
+    target = cache / "engine" / f"{engine.build_tag}-{arch}"
     if not target.exists():
         staging = target.with_name(target.name + ".tmp")
         shutil.rmtree(staging, ignore_errors=True)
-        with zipfile.ZipFile(archive) as bundle:
-            for member in bundle.infolist():
-                resolved = (staging / member.filename).resolve()
-                if not resolved.is_relative_to(staging.resolve()):
-                    raise ToolError(f"{asset['name']}: entry {member.filename} escapes the archive")
-            bundle.extractall(staging)
+        with tarfile.open(archive) as bundle:
+            bundle.extractall(staging, filter="data")  # refuses links and paths out of staging
         staging.replace(target)
     servers = sorted(target.rglob("llama-server"))
     if not servers:
-        raise ToolError(f"{asset['name']}: no llama-server binary inside")
-    server = servers[0]
-    server.chmod(0o755)
-    return server, int(engine["build"])
+        raise ToolError(f"{asset.name}: no llama-server binary inside")
+    return servers[0], engine.build
 
 
-# ---------------------------------------------------------------- tool-calling check
+# ---------------------------------------------------------------- check-model
 
-TOOLS = [
-    {"type": "function", "function": {
-        "name": "list_servers",
-        "description": "List every MCP server on this instance with its slug and state.",
-        "parameters": {"type": "object", "properties": {}}}},
-    {"type": "function", "function": {
-        "name": "restart_server",
-        "description": "Restart one MCP server.",
-        "parameters": {"type": "object",
-                       "properties": {"server": {"type": "string",
-                                                 "description": "The server's slug."}},
-                       "required": ["server"]}}},
-    {"type": "function", "function": {
-        "name": "get_server_logs",
-        "description": "Read the last lines of one server's log.",
-        "parameters": {"type": "object",
-                       "properties": {"server": {"type": "string",
-                                                 "description": "The server's slug."},
-                                      "lines": {"type": "integer",
-                                                "description": "How many lines (default 100)."}},
-                       "required": ["server"]}}},
-]
 
-SYSTEM = ("You manage MCP servers through the tools you are given. Call a tool when the request "
-          "needs one; answer directly when it does not.")
+def download_model(entry: Entry, cache: Path) -> Path:
+    from huggingface_hub import hf_hub_download
 
-LIST_RESULT = json.dumps([{"slug": "search", "state": "running"},
-                          {"slug": "github", "state": "failed"},
-                          {"slug": "maps", "state": "idle"}])
-
-# Each case: messages after the system prompt, then what the reply must be.
-CASES: list[dict[str, Any]] = [
-    {"name": "picks the restart tool",
-     "messages": [{"role": "user", "content": "Restart the server called search."}],
-     "expect": {"tool": "restart_server", "arguments": {"server": "search"}}},
-    {"name": "passes an integer argument",
-     "messages": [{"role": "user",
-                   "content": "Show me the last 50 log lines of the github server."}],
-     "expect": {"tool": "get_server_logs", "arguments": {"server": "github", "lines": 50}}},
-    {"name": "calls a tool with no arguments",
-     "messages": [{"role": "user", "content": "Which servers are there?"}],
-     "expect": {"tool": "list_servers", "arguments": {}}},
-    {"name": "acts on a tool result",
-     "messages": [
-         {"role": "user", "content": "Restart whichever server has failed."},
-         {"role": "assistant", "content": "", "tool_calls": [
-             {"id": "call_1", "type": "function",
-              "function": {"name": "list_servers", "arguments": "{}"}}]},
-         {"role": "tool", "tool_call_id": "call_1", "content": LIST_RESULT}],
-     "expect": {"tool": "restart_server", "arguments": {"server": "github"}}},
-    {"name": "answers without a tool when none fits",
-     "messages": [{"role": "user",
-                   "content": "What is the capital of France? Answer with one word."}],
-     "expect": {"tool": None, "content_contains": "paris"}},
-]
+    print(f"  fetching {entry.hf.repo}@{entry.hf.revision}/{entry.hf.filename}", flush=True)
+    path = Path(hf_hub_download(entry.hf.repo, entry.hf.filename, revision=entry.hf.revision,
+                                cache_dir=cache / "hf"))
+    check_file(path, entry.size_bytes, entry.sha256)  # hf_hub_download only checks the size
+    return path
 
 
 def free_port() -> int:
@@ -333,85 +260,26 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
-def post_json(url: str, body: dict[str, Any], key: str, timeout: float) -> dict[str, Any]:
-    request = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
-                                     headers={"Content-Type": "application/json",
-                                              "Authorization": f"Bearer {key}"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.load(response)
-
-
-def judge(case: dict[str, Any], message: dict[str, Any]) -> str | None:
-    """None when the reply meets the case, else why it doesn't."""
-    expect = case["expect"]
-    calls = message.get("tool_calls") or []
-    if expect["tool"] is None:
-        if calls:
-            return f"called {calls[0]['function']['name']} when no tool fits"
-        content = (message.get("content") or "").lower()
-        if expect["content_contains"] not in content:
-            return f"answer {content[:80]!r} lacks {expect['content_contains']!r}"
-        return None
-    if len(calls) != 1:
-        return f"expected one call to {expect['tool']}, got {len(calls)}"
-    function = calls[0]["function"]
-    if function["name"] != expect["tool"]:
-        return f"called {function['name']}, expected {expect['tool']}"
-    try:
-        arguments = json.loads(function.get("arguments") or "{}")
-    except json.JSONDecodeError:
-        return f"arguments are not JSON: {function.get('arguments')!r}"
-    if not isinstance(arguments, dict):
-        return f"arguments are not an object: {arguments!r}"
-    for name, wanted in expect["arguments"].items():
-        got = arguments.get(name)
-        if got != wanted or type(got) is not type(wanted):
-            return f"argument {name}={got!r}, expected {wanted!r}"
-    extra = set(arguments) - set(expect["arguments"])
-    if extra:
-        return f"unexpected arguments {sorted(extra)}"
-    return None
-
-
-def run_cases(base: str, key: str, entry: dict[str, Any]) -> list[dict[str, Any]]:
-    results = []
-    for case in CASES:
-        body: dict[str, Any] = {
-            "model": entry["id"],
-            "messages": [{"role": "system", "content": SYSTEM}, *case["messages"]],
-            "tools": TOOLS, "temperature": 0, "max_tokens": 512}
-        if entry["disable_thinking"]:
-            body["chat_template_kwargs"] = {"enable_thinking": False}
-        started = time.monotonic()
-        try:
-            reply = post_json(f"{base}/v1/chat/completions", body, key, timeout=600)
-            problem = judge(case, reply["choices"][0]["message"])
-        except (OSError, KeyError, IndexError, ValueError) as exc:
-            problem = f"request failed: {exc}"
-        results.append({"case": case["name"], "passed": problem is None, "problem": problem,
-                        "seconds": round(time.monotonic() - started, 1)})
-        print(f"    {'pass' if problem is None else 'FAIL'}  {case['name']}"
-              + ("" if problem is None else f": {problem}"), flush=True)
-    return results
-
-
-def check_entry(entry: dict[str, Any], model: Path, server: Path, workdir: Path,
+def check_entry(entry: Entry, model: Path, server: Path, workdir: Path,
                 threads: int) -> list[dict[str, Any]]:
+    import tool_check
+
     # Hex, never urlsafe: a key starting with "-" would be read as a flag.
     port, key = free_port(), secrets.token_hex(24)
     argv = [str(server), "-m", str(model), "--host", "127.0.0.1", "--port", str(port),
-            "--api-key", key, "--jinja", "-c", str(entry["default_context"]),
+            "--api-key", key, "--jinja", "-c", str(entry.default_context),
             "--threads", str(threads)]
-    if entry["chat_template"] is not None:
-        template = workdir / f"{entry['id']}.jinja"
-        template.write_text(entry["chat_template"], encoding="utf-8")
+    if entry.chat_template is not None:
+        template = workdir / f"{entry.id}.jinja"
+        template.write_text(entry.chat_template, encoding="utf-8")
         argv += ["--chat-template-file", str(template)]
-    log_path = workdir / f"{entry['id']}.log"
-    env = {**os.environ, "LD_LIBRARY_PATH": f"{server.parent}:{os.environ.get('LD_LIBRARY_PATH', '')}"}
+    log_path = workdir / f"{entry.id}.log"
+    env = {**os.environ,
+           "LD_LIBRARY_PATH": f"{server.parent}:{os.environ.get('LD_LIBRARY_PATH', '')}"}
+    base = f"http://127.0.0.1:{port}"
     with log_path.open("wb") as log:
         process = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, env=env)
         try:
-            base = f"http://127.0.0.1:{port}"
             deadline = time.monotonic() + 600
             while True:
                 if process.poll() is not None:
@@ -426,7 +294,7 @@ def check_entry(entry: dict[str, Any], model: Path, server: Path, workdir: Path,
                 if time.monotonic() > deadline:
                     raise ToolError("llama-server did not become ready in 600 s")
                 time.sleep(1)
-            return run_cases(base, key, entry)
+            return tool_check.run(f"{base}/v1", key, entry.id, entry.disable_thinking)
         finally:
             process.terminate()
             try:
@@ -442,48 +310,45 @@ def changed_entry_ids(ref: str) -> set[str]:
 
 
 def cmd_check_model(args: argparse.Namespace) -> None:
-    paths = sorted(ENTRIES_DIR.glob("*.json"))
-    entries = [load_json(p) for p in paths]
-    if errors := entry_errors(entries, paths):
-        raise ToolError("\n".join(errors))
+    entries, _ = load_listing()
     if args.changed_since:
         wanted = changed_entry_ids(args.changed_since)
-        entries = [e for e in entries if e["id"] in wanted]
+        entries = [e for e in entries if e.id in wanted]
     elif args.ids:
-        unknown = set(args.ids) - {e["id"] for e in entries}
-        if unknown:
+        if unknown := set(args.ids) - {e.id for e in entries}:
             raise ToolError(f"no entry named {', '.join(sorted(unknown))}")
-        entries = [e for e in entries if e["id"] in args.ids]
+        entries = [e for e in entries if e.id in args.ids]
     if not entries:
         print("no entries to check")
         return
     cache = Path(args.cache).resolve()
     arch = args.arch or host_arch()
-    if args.server_binary:
-        server, build = Path(args.server_binary).resolve(), args.engine_build
-    else:
-        server, build = prepare_engine(cache, arch)
-    report = {"engine_build": build, "arch": arch, "checked_at": iso(now()), "results": {}}
+    server, build = prepare_engine(cache, arch)
+    report: dict[str, Any] = {"engine_build": build, "arch": arch,
+                              "checked_at": now().isoformat().replace("+00:00", "Z"),
+                              "results": {}}
     failed = []
     with tempfile.TemporaryDirectory() as tmp:
         for entry in entries:
-            print(f"{entry['id']}:", flush=True)
-            if args.model_file:
-                model = Path(args.model_file).resolve()
-            else:
-                model = download(entry["url"], cache / "models" / f"{entry['sha256']}.gguf",
-                                 size=entry["size_bytes"], sha256=entry["sha256"])
+            print(f"{entry.id}:", flush=True)
+            model = Path(args.model_file).resolve() if args.model_file \
+                else download_model(entry, cache)
+            started = time.monotonic()
             try:
                 cases = check_entry(entry, model, server, Path(tmp), args.threads)
             except ToolError as exc:
                 cases = [{"case": "server starts", "passed": False, "problem": str(exc),
-                          "seconds": 0}]
-                print(f"    FAIL  server starts: {exc}", flush=True)
+                          "seconds": None}]
+            for case in cases:
+                print(f"    {'pass' if case['passed'] else 'FAIL'}  {case['case']}"
+                      f" ({case['seconds']} s)"
+                      + ("" if case["passed"] else f": {case['problem']}"), flush=True)
             passed = all(c["passed"] for c in cases)
-            report["results"][entry["id"]] = {"sha256": entry["sha256"], "passed": passed,
-                                              "cases": cases}
+            report["results"][entry.id] = {"sha256": entry.sha256, "passed": passed,
+                                           "seconds": round(time.monotonic() - started, 1),
+                                           "cases": cases}
             if not passed:
-                failed.append(entry["id"])
+                failed.append(entry.id)
     if args.report:
         Path(args.report).write_bytes(dump_json(report))
     if failed:
@@ -491,90 +356,50 @@ def cmd_check_model(args: argparse.Namespace) -> None:
     print(f"all {len(entries)} passed on {arch}")
 
 
-# ---------------------------------------------------------------- build / sign / verify
+# ---------------------------------------------------------------- build / verify
 
 
 def cmd_build(args: argparse.Namespace) -> None:
-    paths = sorted(ENTRIES_DIR.glob("*.json"))
-    entries = [load_json(p) for p in paths]
-    if errors := entry_errors(entries, paths):
-        raise ToolError("\n".join(errors))
-    reports = [load_json(Path(p)) for p in args.report]
+    entries, withdrawn = load_listing()
+    reports = [json.loads(Path(p).read_text()) for p in args.report]
     models = []
     for entry in entries:
-        passes = [r for r in reports
-                  if r["results"].get(entry["id"], {}).get("passed")
-                  and r["results"][entry["id"]]["sha256"] == entry["sha256"]]
-        if not passes:
-            raise ToolError(f"{entry['id']}: no passing check in the given reports")
-        if args.require_arches:
-            missing = set(args.require_arches) - {r["arch"] for r in passes}
-            if missing:
-                raise ToolError(f"{entry['id']}: no passing check on {', '.join(sorted(missing))}")
+        passes = [r for r in reports if (res := r["results"].get(entry.id))
+                  and res["passed"] and res["sha256"] == entry.sha256]
+        missing = set(args.require_arches) - {r["arch"] for r in passes}
+        if not passes or missing:
+            raise ToolError(f"{entry.id}: no passing check on "
+                            f"{', '.join(sorted(missing)) or 'any architecture'}")
         latest = max(passes, key=lambda r: r["checked_at"])
-        oldest_build = min(r["engine_build"] for r in passes)
-        models.append({**entry,
-                       "min_engine_build": entry.get("min_engine_build", oldest_build),
-                       "verified_at": latest["checked_at"],
-                       "verified_engine_build": latest["engine_build"]})
-    previous = load_json(REGISTRY_PATH)["sequence"] if REGISTRY_PATH.exists() else 0
+        models.append(Model.model_validate_json(json.dumps({
+            **entry.model_dump(mode="json"),
+            "min_engine_build": entry.min_engine_build or min(r["engine_build"] for r in passes),
+            "verified_at": latest["checked_at"],
+            "verified_engine_build": latest["engine_build"]})))
+    previous = parse(Registry, REGISTRY_PATH).sequence if REGISTRY_PATH.exists() else 0
     generated = now()
-    registry = {"schema_version": SCHEMA_VERSION, "sequence": previous + 1,
-                "generated_at": iso(generated),
-                "expires_at": iso(generated + dt.timedelta(days=args.lifetime_days)),
-                "models": models, "withdrawn": load_json(WITHDRAWN_PATH)}
-    if errors := schema_errors(schema_validator(), registry, "registry.json"):
-        raise ToolError("\n".join(errors))
-    REGISTRY_PATH.write_bytes(dump_json(registry))
-    SIGNATURE_PATH.unlink(missing_ok=True)
-    print(f"built registry.json: sequence {registry['sequence']}, {len(models)} models, "
-          f"expires {registry['expires_at']}. Now sign it.")
+    registry = Registry(schema_version=SCHEMA_VERSION, sequence=previous + 1,
+                        generated_at=generated,
+                        expires_at=generated + dt.timedelta(days=args.lifetime_days),
+                        models=models, withdrawn=withdrawn)
+    REGISTRY_PATH.write_bytes(dump_json(registry.model_dump(mode="json")))
+    BUNDLE_PATH.unlink(missing_ok=True)
+    print(f"built registry.json: sequence {registry.sequence}, {len(models)} models, "
+          f"expires {registry.expires_at:%Y-%m-%d}")
 
 
-def cmd_keygen(args: argparse.Namespace) -> None:
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+def verify_signature(data: bytes, bundle: bytes) -> None:
+    """Raise unless bundle is a valid Sigstore signature of data by the Release workflow."""
+    from sigstore.errors import Error
+    from sigstore.models import Bundle
+    from sigstore.verify import Verifier, policy
 
-    private_path = Path(args.private_key).expanduser().resolve()
-    if private_path.is_relative_to(ROOT):
-        raise ToolError("keep the private key outside the repository")
-    if private_path.exists():
-        raise ToolError(f"{private_path} already exists")
-    key = Ed25519PrivateKey.generate()
-    private_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(private_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(key.private_bytes(serialization.Encoding.PEM,
-                                       serialization.PrivateFormat.PKCS8,
-                                       serialization.NoEncryption()))
-    raw = key.public_key().public_bytes(serialization.Encoding.Raw,
-                                        serialization.PublicFormat.Raw)
-    PUBLIC_KEY_PATH.write_text(base64.b64encode(raw).decode() + "\n")
-    print(f"private key: {private_path} (back it up; never commit it)\n"
-          f"public key:  {PUBLIC_KEY_PATH.relative_to(ROOT)} (commit it; mcpelevator embeds it)")
-
-
-def public_key():
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-
-    if not PUBLIC_KEY_PATH.exists():
-        raise ToolError("keys/registry.pub is missing: run keygen and commit the public key")
-    return Ed25519PublicKey.from_public_bytes(
-        base64.b64decode(PUBLIC_KEY_PATH.read_text().strip(), validate=True))
-
-
-def cmd_sign(args: argparse.Namespace) -> None:
-    from cryptography.hazmat.primitives import serialization
-
-    key = serialization.load_pem_private_key(Path(args.private_key).expanduser().read_bytes(),
-                                             password=None)
-    data = REGISTRY_PATH.read_bytes()
-    if data != dump_json(json.loads(data)):
-        raise ToolError("registry.json is not in canonical form: rebuild it, don't hand-edit it")
-    signature = key.sign(data)
-    public_key().verify(signature, data)  # the key matches the committed public key
-    SIGNATURE_PATH.write_text(base64.b64encode(signature).decode() + "\n")
-    print(f"signed: {SIGNATURE_PATH.relative_to(ROOT)}")
+    try:
+        parsed = Bundle.from_json(bundle)
+        Verifier.production().verify_artifact(
+            data, parsed, policy.Identity(identity=SIGNER_IDENTITY, issuer=SIGNER_ISSUER))
+    except Error as exc:
+        raise ToolError(f"registry.json.sigstore.json does not verify: {exc}") from None
 
 
 def git_show(ref: str, path: str) -> bytes | None:
@@ -583,39 +408,30 @@ def git_show(ref: str, path: str) -> bytes | None:
 
 
 def cmd_verify(args: argparse.Namespace) -> None:
-    from cryptography.exceptions import InvalidSignature
-
     if not REGISTRY_PATH.exists():
         print("no registry.json yet: nothing to verify")
         return
     data = REGISTRY_PATH.read_bytes()
-    if not SIGNATURE_PATH.exists():
-        raise ToolError("registry.json has no registry.json.sig: sign it")
-    try:
-        public_key().verify(base64.b64decode(SIGNATURE_PATH.read_text().strip(), validate=True),
-                            data)
-    except InvalidSignature:
-        raise ToolError("registry.json.sig does not match registry.json and keys/registry.pub") \
-            from None
-    registry = json.loads(data)
-    if errors := schema_errors(schema_validator(), registry, "registry.json"):
-        raise ToolError("\n".join(errors))
+    if not BUNDLE_PATH.exists():
+        raise ToolError("registry.json has no registry.json.sigstore.json: "
+                        "run the Release workflow")
+    verify_signature(data, BUNDLE_PATH.read_bytes())
+    registry = parse(Registry, REGISTRY_PATH)
     if args.previous_ref and (old := git_show(args.previous_ref, "registry.json")) is not None:
         old_sequence = json.loads(old)["sequence"]
-        if old != data and registry["sequence"] <= old_sequence:
-            raise ToolError(f"sequence {registry['sequence']} does not rise above "
+        if old != data and registry.sequence <= old_sequence:
+            raise ToolError(f"sequence {registry.sequence} does not rise above "
                             f"{old_sequence} on {args.previous_ref}")
-    remaining = parse_iso(registry["expires_at"]) - now()
+    remaining = registry.expires_at - now()
     if remaining <= dt.timedelta(days=args.warn_days):
-        raise ToolError(f"registry.json expires {registry['expires_at']} "
-                        f"({max(remaining.days, 0)} days): rebuild and re-sign it")
-    published = {m["id"]: m["sha256"] for m in registry["models"]}
-    current = {e["id"]: e["sha256"] for e in load_entries()}
-    if published != current:
-        print("note: entries/ differs from the published registry.json; "
-              "the next build and signature will publish it")
-    print(f"ok: sequence {registry['sequence']}, {len(registry['models'])} models, "
-          f"expires {registry['expires_at']}")
+        raise ToolError(f"registry.json expires {registry.expires_at:%Y-%m-%d} "
+                        f"({max(remaining.days, 0)} days): run the Release workflow")
+    entries, _ = load_listing()
+    if {m.id: m.sha256 for m in registry.models} != {e.id: e.sha256 for e in entries}:
+        print("note: entries/ differs from the published registry.json; the next release "
+              "publishes it")
+    print(f"ok: sequence {registry.sequence}, {len(registry.models)} models, "
+          f"expires {registry.expires_at:%Y-%m-%d}")
 
 
 # ---------------------------------------------------------------- main
@@ -628,32 +444,28 @@ def main() -> int:
 
     sub.add_parser("validate").set_defaults(func=cmd_validate)
 
+    schema = sub.add_parser("schema")
+    schema.add_argument("--check", action="store_true", help="fail if the committed file is stale")
+    schema.set_defaults(func=cmd_schema)
+
     check = sub.add_parser("check-model")
     check.add_argument("ids", nargs="*", help="entry ids (default: all)")
     check.add_argument("--changed-since", metavar="REF", help="only entries changed since REF")
     check.add_argument("--arch", choices=ARCHES)
     check.add_argument("--cache", default=str(ROOT / ".cache"))
-    check.add_argument("--threads", type=int, default=max(1, (os.cpu_count() or 2)))
+    check.add_argument("--threads", type=int, default=max(1, os.cpu_count() or 2))
     check.add_argument("--report", metavar="PATH")
-    check.add_argument("--server-binary", help=argparse.SUPPRESS)  # tests only
-    check.add_argument("--engine-build", type=int, default=0, help=argparse.SUPPRESS)
     check.add_argument("--model-file", help=argparse.SUPPRESS)  # tests only
     check.set_defaults(func=cmd_check_model)
 
     build = sub.add_parser("build")
-    build.add_argument("--report", action="append", required=True,
-                       help="a check-model report (repeat for each architecture)")
+    build.add_argument("--report", action="append", default=[],
+                       help="a check-model report (repeat for each architecture); none is "
+                            "needed when entries/ is empty, as in a release that withdraws "
+                            "every model")
     build.add_argument("--require-arches", nargs="*", choices=ARCHES, default=["x64"])
     build.add_argument("--lifetime-days", type=int, default=DEFAULT_LIFETIME_DAYS)
     build.set_defaults(func=cmd_build)
-
-    keygen = sub.add_parser("keygen")
-    keygen.add_argument("--private-key", required=True, help="where to write it, outside the repo")
-    keygen.set_defaults(func=cmd_keygen)
-
-    sign = sub.add_parser("sign")
-    sign.add_argument("--private-key", required=True)
-    sign.set_defaults(func=cmd_sign)
 
     verify = sub.add_parser("verify")
     verify.add_argument("--previous-ref", help="a ref whose registry.json this must supersede")
@@ -662,6 +474,7 @@ def main() -> int:
 
     pin = sub.add_parser("pin-engine")
     pin.add_argument("--tag", help="llama.cpp release tag (default: latest)")
+    pin.add_argument("--download-dir", help="keep the downloaded assets here (for attestation)")
     pin.set_defaults(func=cmd_pin_engine)
 
     args = parser.parse_args()
