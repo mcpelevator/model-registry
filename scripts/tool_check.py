@@ -7,6 +7,7 @@ pydantic-evals' own agentic evaluators, which read the tool calls the run record
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from opentelemetry import trace
@@ -17,7 +18,12 @@ from pydantic_ai.messages import (ModelMessage, ModelRequest, ModelResponse, Too
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
 from pydantic_ai.providers.openai_compatible import OpenAICompatibleProvider
 from pydantic_evals import Case, Dataset
-from pydantic_evals.evaluators import ArgumentCorrectness, Contains, TrajectoryMatch
+from pydantic_evals.evaluators import (ArgumentCorrectness, Contains, EvaluationReason, Evaluator,
+                                       EvaluatorContext, TrajectoryMatch)
+# The tool-call reader TrajectoryMatch and ArgumentCorrectness use. It is private, so
+# pydantic-evals is pinned exactly, and the tests fail if a bump moves it.
+from pydantic_evals.evaluators.agentic import _extract_tool_calls
+from pydantic_evals.otel import SpanTreeRecordingError
 
 SYSTEM = ("You manage MCP servers through the tools you are given. Call a tool when the request "
           "needs one; answer directly when it does not.")
@@ -57,13 +63,36 @@ def calls(*names: str) -> TrajectoryMatch:
     return TrajectoryMatch(list(names), order="exact", include_failed=True)
 
 
+@dataclass(repr=False)
+class ReadsThenActs(Evaluator[object, object, object]):
+    """Any number of read-only calls, then exactly one call to `action`, and nothing after it.
+
+    A careful model may check a server's logs before restarting it; that is not a mistake.
+    Restarting twice, or calling anything else that changes state, is.
+    """
+
+    action: str
+    read_only: tuple[str, ...]
+
+    def evaluate(self, ctx: EvaluatorContext[object, object, object]) -> EvaluationReason:
+        try:
+            names = [c.name for c in _extract_tool_calls(ctx.span_tree, include_failed=True)]
+        except SpanTreeRecordingError:
+            return EvaluationReason(value=False, reason="no tool calls were recorded")
+        ok = bool(names) and names[-1] == self.action \
+            and all(name in self.read_only for name in names[:-1])
+        return EvaluationReason(value=ok, reason=(
+            f"calls {names!r}: expected any of {list(self.read_only)!r}, "
+            f"then one {self.action!r} and nothing after it"))
+
+
 def arguments(tool: str, expected: dict[str, Any]) -> ArgumentCorrectness:
     """The tool's first call carries exactly these arguments, with these JSON types."""
     return ArgumentCorrectness(tool, expected, match_mode="exact", include_failed=True)
 
 
 # "Acts on a tool result" starts where the earlier hand-written check started it: the model
-# has already called list_servers and has its result.
+# has already called list_servers and has its result. It may read more before it restarts.
 AFTER_LISTING: list[ModelMessage] = [
     ModelRequest(parts=[UserPromptPart("Restart whichever server has failed.")]),
     ModelResponse(parts=[ToolCallPart("list_servers", {}, tool_call_id="call_1")]),
@@ -83,7 +112,7 @@ DATASET = Dataset[str | list[ModelMessage], str, None](name="tool-calling", case
          evaluators=(calls("list_servers"), arguments("list_servers", {}))),
     Case(name="acts on a tool result",
          inputs=AFTER_LISTING,
-         evaluators=(calls("restart_server"),
+         evaluators=(ReadsThenActs("restart_server", ("list_servers", "get_server_logs")),
                      arguments("restart_server", {"server": "github"}))),
     Case(name="answers without a tool when none fits",
          inputs="What is the capital of France? Answer with one word.",

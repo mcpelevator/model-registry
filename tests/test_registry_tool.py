@@ -176,6 +176,20 @@ class RegistryToolTest(unittest.TestCase):
         cases = report["results"]["qwen3-1.7b-q8_0"]["cases"]
         self.assertEqual([c["passed"] for c in cases], [False, False, True, False, False])
 
+    def acts_on_a_tool_result(self, mode, ok):
+        self.check(mode=mode, ok=ok)
+        report = json.loads((self.tmp / "report.json").read_text())
+        return next(c for c in report["results"]["qwen3-1.7b-q8_0"]["cases"]
+                    if c["case"] == "acts on a tool result")
+
+    def test_check_lets_a_model_read_logs_before_it_restarts(self):
+        self.assertTrue(self.acts_on_a_tool_result("reads_first", ok=True)["passed"])
+
+    def test_check_fails_a_model_that_restarts_a_second_server(self):
+        case = self.acts_on_a_tool_result("restarts_twice", ok=False)
+        self.assertFalse(case["passed"])
+        self.assertIn("nothing after it", case["problem"])
+
     # ------------------------------------------------------------ engine
 
     def pin(self, digest_of, ok=True):

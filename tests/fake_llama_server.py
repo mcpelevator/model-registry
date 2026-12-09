@@ -2,7 +2,9 @@
 """A stand-in for llama-server, for testing the check offline.
 
 Speaks just enough OpenAI Chat Completions for pydantic-ai. FAKE_MODE=good answers every
-case correctly; FAKE_MODE=bad calls the wrong tool. Like the real server it requires its
+case correctly; FAKE_MODE=bad calls the wrong tool. Once it has the server list,
+FAKE_MODE=reads_first reads github's logs before restarting it, and FAKE_MODE=restarts_twice
+restarts github and then search. Like the real server it requires its
 API key, and it refuses a request that doesn't turn thinking off (the seed entries ask for it).
 """
 
@@ -40,9 +42,18 @@ def answer(messages):
     last = messages[-1]
     asked = next(m["content"] for m in messages if m["role"] == "user")
     if last["role"] == "tool":
-        if MODE == "good" and asked.startswith("Restart whichever") and '"slug"' in last["content"]:
-            failed = [s["slug"] for s in json.loads(last["content"]) if s["state"] == "failed"]
+        result = last["content"]
+        if MODE == "bad" or not asked.startswith("Restart whichever"):
+            return text("Done.")
+        if '"slug"' in result:
+            failed = [s["slug"] for s in json.loads(result) if s["state"] == "failed"]
+            if MODE == "reads_first":
+                return call("get_server_logs", {"server": failed[0]})
             return call("restart_server", {"server": failed[0]})
+        if MODE == "reads_first" and result.startswith("[github]"):
+            return call("restart_server", {"server": "github"})
+        if MODE == "restarts_twice" and result == "Restarted github.":
+            return call("restart_server", {"server": "search"})
         return text("Done.")
     if MODE == "bad":
         return call("list_servers", {})
