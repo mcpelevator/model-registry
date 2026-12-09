@@ -38,7 +38,8 @@ jobs:
 
   models:
     name: Check models (${{ matrix.arch }})
-    # On a pull request only the entries it changes; on schedule or by hand, all of them.
+    # On a pull request the entries it changes (all of them if it moves the engine);
+    # on schedule or by hand, all of them.
     strategy:
       fail-fast: false
       matrix:
@@ -79,7 +80,9 @@ jobs:
         if: steps.engine.outputs.pinned == 'true'
         run: |
           args=(--arch "${{ matrix.arch }}" --report "report-${{ matrix.arch }}.json")
-          if [ "${{ github.event_name }}" = pull_request ]; then
+          # A pull request checks the entries it changes, or all of them when it moves the engine.
+          if [ "${{ github.event_name }}" = pull_request ] \
+              && git diff --quiet "origin/${{ github.base_ref }}...HEAD" -- engine.json; then
             args+=(--changed-since "origin/${{ github.base_ref }}")
           fi
           python scripts/registry_tool.py check-model "${args[@]}"

@@ -72,6 +72,12 @@ can't sign a registry.
    python scripts/registry_tool.py verify
    ```
 
+If the release withdraws a model because it's unsafe, also raise mcpelevator's embedded
+minimum sequence to this release's sequence. An instance never accepts a sequence below the
+highest one it has seen, and a fresh install never accepts one below that embedded minimum.
+So once a release carries it, an older signed copy can't bring the model back, even on a new
+install.
+
 A registry expires 90 days after it's built. The weekly CI run fails three weeks before that,
 as a reminder to build and sign again.
 
