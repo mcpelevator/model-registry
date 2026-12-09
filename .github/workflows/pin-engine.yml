@@ -1,13 +1,14 @@
 name: Pin engine
 
-# Pins a llama.cpp release's prebuilt Ubuntu CPU builds (x64, arm64) into engine.json, with
-# SHA-256 hashes of the bytes downloaded, and opens a pull request. The CI on that pull request
-# then checks every model with the new engine.
+# Pins a llama.cpp release's prebuilt Ubuntu CPU builds (x64, arm64) into engine.json: the
+# release tag, the build release that holds the files, and each file's size and SHA-256 (of
+# the bytes downloaded, cross-checked with GitHub's digest). Each file must carry llama.cpp's
+# build-provenance attestation. Then it opens a pull request, whose CI checks every model.
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: llama.cpp release tag, e.g. b6000 (empty = latest release)
+        description: llama.cpp release tag, e.g. v1.1.1 or b12977 (empty = latest release)
         required: false
 
 permissions:
@@ -18,20 +19,26 @@ jobs:
   pin:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+          cache: pip
       - run: pip install -r requirements.txt
       - name: Pin
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
         run: |
-          if [ -n "${{ inputs.tag }}" ]; then
-            python scripts/registry_tool.py pin-engine --tag "${{ inputs.tag }}"
-          else
-            python scripts/registry_tool.py pin-engine
-          fi
+          python scripts/registry_tool.py pin-engine --download-dir "$RUNNER_TEMP/engine" \
+            ${TAG:+--tag "$TAG"}
+      - name: Verify the build-provenance attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for file in "$RUNNER_TEMP"/engine/*.tar.gz; do
+            gh attestation verify "$file" --repo ggml-org/llama.cpp
+          done
       - name: Open a pull request
         env:
           GH_TOKEN: ${{ github.token }}
@@ -39,8 +46,8 @@ jobs:
           if git diff --quiet -- engine.json && git ls-files --error-unmatch engine.json >/dev/null 2>&1; then
             echo "engine.json is already at this release"; exit 0
           fi
-          tag=$(python -c "import json; print(json.load(open('engine.json'))['tag'])")
-          branch="pin-engine-$tag"
+          tag=$(python -c "import json; e = json.load(open('engine.json')); print(f\"{e['tag']} ({e['build_tag']})\")")
+          branch="pin-engine-$(python -c "import json; print(json.load(open('engine.json'))['build_tag'])")"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch -c "$branch"
@@ -48,5 +55,5 @@ jobs:
           git commit -m "Pin llama.cpp $tag"
           git push -u origin "$branch"
           gh pr create --title "Pin llama.cpp $tag" \
-            --body "Pins llama.cpp $tag's prebuilt Ubuntu CPU builds. CI checks every model with it." \
+            --body "Pins llama.cpp $tag's prebuilt Ubuntu CPU builds (attestations verified). CI checks every model with it." \
             || echo "::warning::could not open the pull request (Actions may not be allowed to); open one from $branch"
