@@ -84,7 +84,10 @@ The weekly CI run fails three weeks before the registry expires, as a reminder t
 ## Tool
 
 `scripts/registry_tool.py` (`validate`, `schema`, `check-model`, `build`, `verify`,
-`pin-engine`) needs Python 3.12 and `requirements.txt`. Its tests run offline against a fake
+`pin-engine`) needs Python 3.12 and `requirements.txt` (exact pins; `requirements.lock` adds every
+transitive package with its hashes, and every workflow installs from it with `--require-hashes`;
+regenerate it with `uv pip compile requirements.txt --universal --python-version 3.12
+--generate-hashes -o requirements.lock` after changing a pin). Its tests run offline against a fake
 `llama-server`:
 
 ```sh

@@ -23,7 +23,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -r requirements.txt
+      - run: pip install --require-hashes -r requirements.lock
       - name: Validate entries
         run: python scripts/registry_tool.py validate
       - name: Schema is generated from the data model
@@ -62,7 +62,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -r requirements.txt
+      - run: pip install --require-hashes -r requirements.lock
       - name: Is the engine pinned for this architecture?
         id: engine
         run: |
