@@ -81,6 +81,8 @@ jobs:
           merge-multiple: true
       - name: Build
         run: |
+          # No reports when entries/ is empty (a release withdrawing every model).
+          shopt -s nullglob
           args=()
           for report in reports/*.json; do args+=(--report "$report"); done
           python scripts/registry_tool.py build "${args[@]}"

@@ -214,6 +214,19 @@ class RegistryToolTest(unittest.TestCase):
         report.write_text(report.read_text().replace('"x64"', '"arm64"'))
         self.assertIn("x64", self.tool("build", "--report", str(report), ok=False).stderr)
 
+    def test_build_publishes_a_withdrawal_of_every_model(self):
+        withdrawn = []
+        for path in sorted((self.root / "entries").glob("*.json")):
+            entry = json.loads(path.read_text())
+            withdrawn.append({"id": entry["id"], "sha256": entry["sha256"],
+                              "reason": "pulled for testing"})
+            path.unlink()
+        (self.root / "withdrawn.json").write_text(json.dumps(withdrawn))
+        self.tool("build")
+        registry = json.loads((self.root / "registry.json").read_text())
+        self.assertEqual(registry["models"], [])
+        self.assertEqual(len(registry["withdrawn"]), 2)
+
     def test_verify_needs_a_bundle(self):
         self.build()
         self.assertIn("sigstore.json", self.tool("verify", ok=False).stderr)

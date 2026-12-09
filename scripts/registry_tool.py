@@ -459,8 +459,10 @@ def main() -> int:
     check.set_defaults(func=cmd_check_model)
 
     build = sub.add_parser("build")
-    build.add_argument("--report", action="append", required=True,
-                       help="a check-model report (repeat for each architecture)")
+    build.add_argument("--report", action="append", default=[],
+                       help="a check-model report (repeat for each architecture); none is "
+                            "needed when entries/ is empty, as in a release that withdraws "
+                            "every model")
     build.add_argument("--require-arches", nargs="*", choices=ARCHES, default=["x64"])
     build.add_argument("--lifetime-days", type=int, default=DEFAULT_LIFETIME_DAYS)
     build.set_defaults(func=cmd_build)
