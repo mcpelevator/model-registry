@@ -1,0 +1,19 @@
+{
+  "id": "qwen3-1.7b-q8_0",
+  "name": "Qwen3 1.7B (Q8_0)",
+  "good_for": "Light tasks on small machines: status questions, restarting a server, reading logs.",
+  "parameters": "1.7B",
+  "quantization": "Q8_0",
+  "url": "https://huggingface.co/Qwen/Qwen3-1.7B-GGUF/resolve/90862c4b9d2787eaed51d12237eafdfe7c5f6077/Qwen3-1.7B-Q8_0.gguf",
+  "size_bytes": 1834426016,
+  "sha256": "061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a",
+  "context_length": 32768,
+  "default_context": 8192,
+  "min_ram_bytes": 3758096384,
+  "license": {
+    "name": "Apache-2.0",
+    "url": "https://huggingface.co/Qwen/Qwen3-1.7B-GGUF"
+  },
+  "chat_template": null,
+  "disable_thinking": true
+}

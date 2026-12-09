@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * 1" # weekly: re-check every model and warn before the registry expires
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  registry:
+    name: Validate, test, verify
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Validate entries and schema
+        run: python scripts/registry_tool.py validate
+      - name: Test the tool
+        run: python -m unittest discover -s tests
+      - name: Verify signature, sequence and expiry
+        run: |
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            prev="origin/${{ github.base_ref }}"
+          else
+            prev="HEAD~1"
+          fi
+          python scripts/registry_tool.py verify --previous-ref "$prev"
+
+  models:
+    name: Check models (${{ matrix.arch }})
+    # On a pull request only the entries it changes; on schedule or by hand, all of them.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Is the engine pinned for this architecture?
+        id: engine
+        run: |
+          if [ ! -f engine.json ]; then
+            echo "::error::engine.json is missing: run the 'Pin engine' workflow and merge its pull request"
+            exit 1
+          fi
+          if python -c "import json,sys; sys.exit(0 if '${{ matrix.arch }}' in json.load(open('engine.json'))['assets'] else 1)"; then
+            echo "pinned=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::the pinned engine has no ${{ matrix.arch }} build; skipping"
+          fi
+      - uses: actions/cache@v4
+        if: steps.engine.outputs.pinned == 'true'
+        with:
+          path: .cache
+          key: models-${{ matrix.arch }}-${{ hashFiles('engine.json', 'entries/*.json') }}
+          restore-keys: models-${{ matrix.arch }}-
+      - name: Download, verify and test models
+        if: steps.engine.outputs.pinned == 'true'
+        run: |
+          args=(--arch "${{ matrix.arch }}" --report "report-${{ matrix.arch }}.json")
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            args+=(--changed-since "origin/${{ github.base_ref }}")
+          fi
+          python scripts/registry_tool.py check-model "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.engine.outputs.pinned == 'true'
+        with:
+          name: report-${{ matrix.arch }}
+          path: report-${{ matrix.arch }}.json
+          if-no-files-found: ignore

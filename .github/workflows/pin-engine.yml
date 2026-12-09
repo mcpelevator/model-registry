@@ -1,0 +1,52 @@
+name: Pin engine
+
+# Pins a llama.cpp release's prebuilt Ubuntu CPU builds (x64, arm64) into engine.json, with
+# SHA-256 hashes of the bytes downloaded, and opens a pull request. The CI on that pull request
+# then checks every model with the new engine.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: llama.cpp release tag, e.g. b6000 (empty = latest release)
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  pin:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Pin
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            python scripts/registry_tool.py pin-engine --tag "${{ inputs.tag }}"
+          else
+            python scripts/registry_tool.py pin-engine
+          fi
+      - name: Open a pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet -- engine.json && git ls-files --error-unmatch engine.json >/dev/null 2>&1; then
+            echo "engine.json is already at this release"; exit 0
+          fi
+          tag=$(python -c "import json; print(json.load(open('engine.json'))['tag'])")
+          branch="pin-engine-$tag"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add engine.json
+          git commit -m "Pin llama.cpp $tag"
+          git push -u origin "$branch"
+          gh pr create --title "Pin llama.cpp $tag" \
+            --body "Pins llama.cpp $tag's prebuilt Ubuntu CPU builds. CI checks every model with it." \
+            || echo "::warning::could not open the pull request (Actions may not be allowed to); open one from $branch"
