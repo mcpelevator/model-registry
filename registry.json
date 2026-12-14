@@ -1,0 +1,61 @@
+{
+  "expires_at": "2027-03-14T17:09:49Z",
+  "generated_at": "2026-12-14T17:09:49Z",
+  "models": [
+    {
+      "chat_template": null,
+      "context_length": 32768,
+      "default_context": 8192,
+      "disable_thinking": true,
+      "good_for": "Light tasks on small machines: status questions, restarting a server, reading logs.",
+      "hf": {
+        "filename": "Qwen3-1.7B-Q8_0.gguf",
+        "repo": "Qwen/Qwen3-1.7B-GGUF",
+        "revision": "90862c4b9d2787eaed51d12237eafdfe7c5f6077"
+      },
+      "id": "qwen3-1.7b-q8_0",
+      "license": {
+        "name": "Apache-2.0",
+        "url": "https://huggingface.co/Qwen/Qwen3-1.7B-GGUF"
+      },
+      "min_engine_build": 12977,
+      "min_ram_bytes": 3758096384,
+      "name": "Qwen3 1.7B (Q8_0)",
+      "parameters": "1.7B",
+      "quantization": "Q8_0",
+      "sha256": "061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a",
+      "size_bytes": 1834426016,
+      "verified_at": "2026-12-14T17:05:38Z",
+      "verified_engine_build": 12977
+    },
+    {
+      "chat_template": null,
+      "context_length": 32768,
+      "default_context": 8192,
+      "disable_thinking": true,
+      "good_for": "Simple multi-step tasks: find what failed, read its logs, restart it, report back.",
+      "hf": {
+        "filename": "Qwen3-4B-Q4_K_M.gguf",
+        "repo": "Qwen/Qwen3-4B-GGUF",
+        "revision": "bc640142c66e1fdd12af0bd68f40445458f3869b"
+      },
+      "id": "qwen3-4b-q4_k_m",
+      "license": {
+        "name": "Apache-2.0",
+        "url": "https://huggingface.co/Qwen/Qwen3-4B-GGUF"
+      },
+      "min_engine_build": 12977,
+      "min_ram_bytes": 4831838208,
+      "name": "Qwen3 4B (Q4_K_M)",
+      "parameters": "4B",
+      "quantization": "Q4_K_M",
+      "sha256": "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
+      "size_bytes": 2497280256,
+      "verified_at": "2026-12-14T17:05:38Z",
+      "verified_engine_build": 12977
+    }
+  ],
+  "schema_version": 1,
+  "sequence": 1,
+  "withdrawn": []
+}
