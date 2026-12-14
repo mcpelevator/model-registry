@@ -1,119 +1,387 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/mcpelevator/model-registry/schema/registry.schema.json",
-  "title": "mcpelevator model registry",
-  "description": "The signed document mcpelevator reads. Every field is data: nothing here becomes a command line, a host, a port, a key or a file path on the instance.",
-  "type": "object",
-  "properties": {
-    "schema_version": { "const": 1 },
-    "sequence": {
-      "description": "Rises with every published version. mcpelevator refuses a registry lower than the copy it holds.",
-      "type": "integer",
-      "minimum": 1
-    },
-    "generated_at": { "type": "string", "format": "date-time" },
-    "expires_at": {
-      "description": "After this time mcpelevator allows no new downloads from this copy.",
-      "type": "string",
-      "format": "date-time"
-    },
-    "models": {
-      "type": "array",
-      "items": { "$ref": "#/$defs/model" }
-    },
-    "withdrawn": {
-      "description": "Models pulled from the registry. An instance that downloaded one refuses to start it.",
-      "type": "array",
-      "items": { "$ref": "#/$defs/withdrawal" }
-    }
-  },
-  "required": ["schema_version", "sequence", "generated_at", "expires_at", "models", "withdrawn"],
-  "additionalProperties": false,
   "$defs": {
-    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$" },
-    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-    "https_url": { "type": "string", "pattern": "^https://[^\\s]+$", "maxLength": 2048 },
-    "plain_text": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[^<>\\u0000-\\u001f]+$" },
-    "entry_fields": {
-      "type": "object",
+    "Entry": {
+      "additionalProperties": false,
+      "description": "A file under entries/.",
       "properties": {
-        "id": { "$ref": "#/$defs/id" },
-        "name": { "$ref": "#/$defs/plain_text" },
-        "good_for": { "$ref": "#/$defs/plain_text" },
-        "parameters": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?[BM]$" },
-        "quantization": { "type": "string", "pattern": "^[A-Za-z0-9_]{1,16}$" },
-        "url": { "$ref": "#/$defs/https_url" },
-        "size_bytes": { "type": "integer", "minimum": 1 },
-        "sha256": { "$ref": "#/$defs/sha256" },
+        "chat_template": {
+          "anyOf": [
+            {
+              "maxLength": 65536,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Jinja chat template text, or null to use the one in the GGUF. mcpelevator writes it to a file it names itself.",
+          "title": "Chat Template"
+        },
         "context_length": {
           "description": "The model's maximum context, in tokens.",
-          "type": "integer",
-          "minimum": 512
+          "minimum": 512,
+          "title": "Context Length",
+          "type": "integer"
         },
         "default_context": {
-          "description": "The context mcpelevator uses unless the instance setting caps it lower.",
-          "type": "integer",
-          "minimum": 512
-        },
-        "min_ram_bytes": {
-          "description": "Free RAM needed to run at default_context.",
-          "type": "integer",
-          "minimum": 1
-        },
-        "license": {
-          "type": "object",
-          "properties": {
-            "name": { "$ref": "#/$defs/plain_text" },
-            "url": { "$ref": "#/$defs/https_url" }
-          },
-          "required": ["name", "url"],
-          "additionalProperties": false
-        },
-        "chat_template": {
-          "description": "Jinja chat template text, or null to use the one in the GGUF. mcpelevator writes it to a file it names itself.",
-          "type": ["string", "null"],
-          "maxLength": 65536
+          "description": "The context mcpelevator uses unless the instance setting caps it lower. At most context_length.",
+          "minimum": 512,
+          "title": "Default Context",
+          "type": "integer"
         },
         "disable_thinking": {
           "description": "Send chat_template_kwargs {\"enable_thinking\": false} with each request.",
+          "title": "Disable Thinking",
           "type": "boolean"
         },
+        "good_for": {
+          "maxLength": 200,
+          "minLength": 1,
+          "pattern": "^[^<>\\u0000-\\u001f]+$",
+          "title": "Good For",
+          "type": "string"
+        },
+        "hf": {
+          "$ref": "#/$defs/HfFile"
+        },
+        "id": {
+          "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "license": {
+          "$ref": "#/$defs/License"
+        },
         "min_engine_build": {
-          "description": "The oldest llama.cpp build (the N in bN) that runs this model. Optional in an entry: the build step fills it with the build that verified the model, the oldest one known to work.",
-          "type": "integer",
-          "minimum": 1
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The oldest llama.cpp build (the N in bN) that runs this model. Optional in an entry: the build step fills it with the oldest build a passing check used.",
+          "title": "Min Engine Build"
+        },
+        "min_ram_bytes": {
+          "description": "Free RAM needed to run at default_context.",
+          "minimum": 1,
+          "title": "Min Ram Bytes",
+          "type": "integer"
+        },
+        "name": {
+          "maxLength": 200,
+          "minLength": 1,
+          "pattern": "^[^<>\\u0000-\\u001f]+$",
+          "title": "Name",
+          "type": "string"
+        },
+        "parameters": {
+          "pattern": "^[0-9]+(\\.[0-9]+)?[BM]$",
+          "title": "Parameters",
+          "type": "string"
+        },
+        "quantization": {
+          "pattern": "^[A-Za-z0-9_]{1,16}$",
+          "title": "Quantization",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "size_bytes": {
+          "minimum": 1,
+          "title": "Size Bytes",
+          "type": "integer"
         }
       },
       "required": [
-        "id", "name", "good_for", "parameters", "quantization", "url", "size_bytes", "sha256",
-        "context_length", "default_context", "min_ram_bytes", "license", "chat_template",
+        "id",
+        "name",
+        "good_for",
+        "parameters",
+        "quantization",
+        "hf",
+        "size_bytes",
+        "sha256",
+        "context_length",
+        "default_context",
+        "min_ram_bytes",
+        "license",
+        "chat_template",
         "disable_thinking"
-      ]
+      ],
+      "title": "Entry",
+      "type": "object"
     },
-    "entry": {
-      "description": "A file under entries/.",
-      "$ref": "#/$defs/entry_fields",
-      "unevaluatedProperties": false
+    "HfFile": {
+      "additionalProperties": false,
+      "description": "A file in a Hugging Face model repository, pinned to a commit.",
+      "properties": {
+        "filename": {
+          "maxLength": 200,
+          "pattern": "^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*\\.gguf$",
+          "title": "Filename",
+          "type": "string"
+        },
+        "repo": {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$",
+          "title": "Repo",
+          "type": "string"
+        },
+        "revision": {
+          "description": "The commit the file is taken from, never a branch name.",
+          "pattern": "^[0-9a-f]{40}$",
+          "title": "Revision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo",
+        "revision",
+        "filename"
+      ],
+      "title": "HfFile",
+      "type": "object"
     },
-    "model": {
+    "License": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "maxLength": 200,
+          "minLength": 1,
+          "pattern": "^[^<>\\u0000-\\u001f]+$",
+          "title": "Name",
+          "type": "string"
+        },
+        "url": {
+          "maxLength": 2048,
+          "pattern": "^https://[^\\s]+$",
+          "title": "Url",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "url"
+      ],
+      "title": "License",
+      "type": "object"
+    },
+    "Model": {
+      "additionalProperties": false,
       "description": "An entry as published, stamped from a passing check report.",
-      "$ref": "#/$defs/entry_fields",
       "properties": {
-        "verified_at": { "type": "string", "format": "date-time" },
-        "verified_engine_build": { "type": "integer", "minimum": 1 }
+        "chat_template": {
+          "anyOf": [
+            {
+              "maxLength": 65536,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Jinja chat template text, or null to use the one in the GGUF. mcpelevator writes it to a file it names itself.",
+          "title": "Chat Template"
+        },
+        "context_length": {
+          "description": "The model's maximum context, in tokens.",
+          "minimum": 512,
+          "title": "Context Length",
+          "type": "integer"
+        },
+        "default_context": {
+          "description": "The context mcpelevator uses unless the instance setting caps it lower. At most context_length.",
+          "minimum": 512,
+          "title": "Default Context",
+          "type": "integer"
+        },
+        "disable_thinking": {
+          "description": "Send chat_template_kwargs {\"enable_thinking\": false} with each request.",
+          "title": "Disable Thinking",
+          "type": "boolean"
+        },
+        "good_for": {
+          "maxLength": 200,
+          "minLength": 1,
+          "pattern": "^[^<>\\u0000-\\u001f]+$",
+          "title": "Good For",
+          "type": "string"
+        },
+        "hf": {
+          "$ref": "#/$defs/HfFile"
+        },
+        "id": {
+          "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "license": {
+          "$ref": "#/$defs/License"
+        },
+        "min_engine_build": {
+          "minimum": 1,
+          "title": "Min Engine Build",
+          "type": "integer"
+        },
+        "min_ram_bytes": {
+          "description": "Free RAM needed to run at default_context.",
+          "minimum": 1,
+          "title": "Min Ram Bytes",
+          "type": "integer"
+        },
+        "name": {
+          "maxLength": 200,
+          "minLength": 1,
+          "pattern": "^[^<>\\u0000-\\u001f]+$",
+          "title": "Name",
+          "type": "string"
+        },
+        "parameters": {
+          "pattern": "^[0-9]+(\\.[0-9]+)?[BM]$",
+          "title": "Parameters",
+          "type": "string"
+        },
+        "quantization": {
+          "pattern": "^[A-Za-z0-9_]{1,16}$",
+          "title": "Quantization",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "size_bytes": {
+          "minimum": 1,
+          "title": "Size Bytes",
+          "type": "integer"
+        },
+        "verified_at": {
+          "format": "date-time",
+          "title": "Verified At",
+          "type": "string"
+        },
+        "verified_engine_build": {
+          "minimum": 1,
+          "title": "Verified Engine Build",
+          "type": "integer"
+        }
       },
-      "required": ["verified_at", "verified_engine_build", "min_engine_build"],
-      "unevaluatedProperties": false
+      "required": [
+        "id",
+        "name",
+        "good_for",
+        "parameters",
+        "quantization",
+        "hf",
+        "size_bytes",
+        "sha256",
+        "context_length",
+        "default_context",
+        "min_ram_bytes",
+        "license",
+        "chat_template",
+        "disable_thinking",
+        "min_engine_build",
+        "verified_at",
+        "verified_engine_build"
+      ],
+      "title": "Model",
+      "type": "object"
     },
-    "withdrawal": {
-      "type": "object",
+    "Registry": {
+      "additionalProperties": false,
+      "description": "The signed document mcpelevator reads.",
       "properties": {
-        "id": { "$ref": "#/$defs/id" },
-        "sha256": { "$ref": "#/$defs/sha256" },
-        "reason": { "$ref": "#/$defs/plain_text" }
+        "expires_at": {
+          "description": "After this time mcpelevator allows no new downloads from this copy.",
+          "format": "date-time",
+          "title": "Expires At",
+          "type": "string"
+        },
+        "generated_at": {
+          "format": "date-time",
+          "title": "Generated At",
+          "type": "string"
+        },
+        "models": {
+          "items": {
+            "$ref": "#/$defs/Model"
+          },
+          "title": "Models",
+          "type": "array"
+        },
+        "schema_version": {
+          "const": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        },
+        "sequence": {
+          "description": "Rises with every published version. mcpelevator refuses a registry lower than the copy it holds.",
+          "minimum": 1,
+          "title": "Sequence",
+          "type": "integer"
+        },
+        "withdrawn": {
+          "description": "Models pulled from the registry. An instance that downloaded one refuses to start it.",
+          "items": {
+            "$ref": "#/$defs/Withdrawal"
+          },
+          "title": "Withdrawn",
+          "type": "array"
+        }
       },
-      "required": ["id", "sha256", "reason"],
-      "additionalProperties": false
+      "required": [
+        "schema_version",
+        "sequence",
+        "generated_at",
+        "expires_at",
+        "models",
+        "withdrawn"
+      ],
+      "title": "Registry",
+      "type": "object"
+    },
+    "Withdrawal": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "reason": {
+          "maxLength": 200,
+          "minLength": 1,
+          "pattern": "^[^<>\\u0000-\\u001f]+$",
+          "title": "Reason",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "sha256",
+        "reason"
+      ],
+      "title": "Withdrawal",
+      "type": "object"
     }
-  }
+  },
+  "$id": "https://github.com/mcpelevator/model-registry/schema/registry.schema.json",
+  "$ref": "#/$defs/Registry",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Generated from scripts/registry_models.py (python scripts/registry_tool.py schema); do not edit by hand. The document is a Registry; each file under entries/ is an Entry. Not expressible here and checked by the tool: default_context <= context_length, unique id and sha256, no withdrawn sha256 still listed, an entry's file name is its id.",
+  "title": "mcpelevator model registry"
 }
